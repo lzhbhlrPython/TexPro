@@ -28,9 +28,15 @@ module.exports = async ({ window, key, wait, type, click, open, save, shot, js, 
   await save(); assert.equal(fs.readFileSync(a, 'utf8'), sourceA.replace('Chapter A.', 'Chapter A. First edit.')); assert.equal(fs.readFileSync(main, 'utf8'), master);
   await click(line(b, 'Chapter B.')); await key('Right', ['meta']); await type(' Second edit.'); await save();
   assert.equal(fs.readFileSync(b, 'utf8'), sourceB.replace('Chapter B.', 'Chapter B. Second edit.'));
+  await click(line(a, 'First edit.'));
   await key('z', ['meta']); await save(); assert.equal(fs.readFileSync(b, 'utf8'), sourceB);
-  await click(line(a, 'First edit.')); await key('z', ['meta']); await save(); assert.equal(fs.readFileSync(a, 'utf8'), sourceA);
+  assert.ok(fs.readFileSync(a, 'utf8').includes('First edit.'));
+  await wait(`document.activeElement===document.querySelector(${JSON.stringify(content(b))})`);
+  await key('z', ['meta']); await save(); assert.equal(fs.readFileSync(a, 'utf8'), sourceA);
   await key('z', ['meta', 'shift']); await save(); assert.ok(fs.readFileSync(a, 'utf8').includes('First edit.'));
+  await js(`document.activeElement.dispatchEvent(new InputEvent('beforeinput',{inputType:'historyRedo',bubbles:true,cancelable:true}));true`);
+  await save(); assert.ok(fs.readFileSync(b, 'utf8').includes('Second edit.'));
+  await key('z', ['meta']); await save(); assert.equal(fs.readFileSync(b, 'utf8'), sourceB);
   await click(line(nested, 'Nested paragraph.')); await key('Right', ['meta']); await type(' Nested edit.'); await save();
   assert.equal(fs.readFileSync(nested, 'utf8'), 'Nested paragraph. Nested edit.\n'); assert.equal(fs.readFileSync(main, 'utf8'), master);
   const starts = await js(`[${line(main, 'Main anchor.')},${line(a, 'First edit.')},${line(nested, 'Nested edit.')}].map(e=>e.getBoundingClientRect().left)`);
@@ -63,6 +69,10 @@ module.exports = async ({ window, key, wait, type, click, open, save, shot, js, 
   assert.ok(fs.readFileSync(main, 'utf8').includes('ref{sec:revised}'), fs.readFileSync(main, 'utf8'));
   assert.ok(fs.readFileSync(a, 'utf8').includes('label{sec:revised}'));
   assert.ok(fs.readFileSync(b, 'utf8').includes('ref{sec:revised}'));
+  await click(line(b, 'B end.')); await key('Right', ['meta']); await type(' After rename.'); await save();
+  await click(line(main, 'Main anchor.')); await key('z', ['meta']); await save();
+  assert.ok(!fs.readFileSync(b, 'utf8').includes('After rename.'));
+  assert.ok(fs.readFileSync(main, 'utf8').includes('ref{sec:revised}'));
   await key('z', ['meta']); await save();
   assert.equal(fs.readFileSync(main, 'utf8'), master); assert.ok(fs.readFileSync(a, 'utf8').includes('label{sec:a}'));
   // A child widget can open its studio even while the main prose owns focus.
@@ -80,6 +90,20 @@ module.exports = async ({ window, key, wait, type, click, open, save, shot, js, 
   assert.ok(fs.readFileSync(a, 'utf8').includes(changedDiagram)); assert.equal(fs.readFileSync(main, 'utf8'), master);
   await key('z', ['meta']); await save(); assert.ok(fs.readFileSync(a, 'utf8').includes(diagram), fs.readFileSync(a, 'utf8'));
   await key('z', ['meta']); await save(); assert.ok(!fs.readFileSync(a, 'utf8').includes('tikzpicture'));
+  // Switching to source unmounts the included editors. Undo from the parent
+  // must use the cached child history and restore the caret in its own file.
+  await click(line(b, 'B end.')); await key('Right', ['meta']); await type(' Cached edit.');
+  await click(line(main, 'Main anchor.')); await open('visual');
+  await wait(`!document.querySelector('.cm-included-writing')`);
+  await click(line(main, 'Main anchor.')); await key('z', ['meta']);
+  await wait(`document.activeElement===document.querySelector(${JSON.stringify(content(b))})`);
+  await save(); assert.equal(fs.readFileSync(b, 'utf8'), sourceB);
+  await key('z', ['meta', 'shift']); await save(); assert.ok(fs.readFileSync(b, 'utf8').includes('Cached edit.'));
+  await key('z', ['meta']); await save(); assert.equal(fs.readFileSync(b, 'utf8'), sourceB);
+  await js(`window.dispatchEvent(new CustomEvent('texpro:writing-jump',{detail:{file:${JSON.stringify(main)},line:4}}));true`);
+  await wait(`!!document.querySelector(${JSON.stringify(content(main))})`);
+  await open('visual');
+  await wait(`!!document.querySelector(${JSON.stringify(content(b))})`);
   // Autosave covers buffers edited in the paper even without opening their tabs.
   await js(`localStorage.setItem('texpro.settings.v1',JSON.stringify({...JSON.parse(localStorage.getItem('texpro.settings.v1')||'{}'),autoSave:true}));true`);
   const reloaded = new Promise(resolve => window.webContents.once('did-finish-load', resolve)); window.webContents.reload(); await reloaded;
@@ -89,5 +113,5 @@ module.exports = async ({ window, key, wait, type, click, open, save, shot, js, 
   while (!fs.readFileSync(b, 'utf8').includes('Autosaved.') && Date.now() - started < 6000) await new Promise(resolve => setTimeout(resolve, 100));
   assert.ok(fs.readFileSync(b, 'utf8').includes('Autosaved.')); assert.equal(fs.readFileSync(main, 'utf8'), master);
   assert.deepEqual(await js('window.__flowErrors || []'), []);
-  console.log('PASS composed writing: nested file input, one column, stable focus, exact buffers, independent undo/redo, select-all confinement, keyboard boundaries, IME, project label undo, embedded studio edits, save/autosave, repeated projection, three themes and narrow layout');
+  console.log('PASS composed writing: nested file input, one column, stable focus, exact buffers, chronological undo/redo, select-all confinement, keyboard boundaries, IME, grouped label undo, embedded studio edits, save/autosave, repeated projection, three themes and narrow layout');
 };

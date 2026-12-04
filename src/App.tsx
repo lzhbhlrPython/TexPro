@@ -8,7 +8,8 @@ import { useExtensions } from './app/extensions/useExtensions';
 import { useExtensionRunner } from './app/extensions/useExtensionRunner';
 import { localize } from './app/extensions/contracts';
 import { ExtensionTool } from './components/ExtensionTool';
-import { ChangeSet, Text, Transaction } from '@codemirror/state';
+import { ChangeSet, Transaction } from '@codemirror/state';
+import { detachedHistoryState, historyTransaction, projectEdit, ProjectWritingHistory } from './editor/projectWritingHistory';
 import { renameLabels, textChange } from './lib/labelRename';
 import { planPlaceholder } from './lib/writingAids';
 import { parseWritingAids, applyCtexTypography, type PlaceholderKind, type WritingPlaceholder } from '../electron/services/writing-aids-core.mjs';
@@ -251,7 +252,7 @@ export default function App() {
   const settingsRef = useRef(settings);
   const editorRef = useRef<EditorHandle | null>(null);
   const writingSessions = useRef<WritingSessions>(new Map());
-  const renameHistory = useRef<{ items: Array<{ before: Record<string, string>; after: Record<string, string>; edits: Record<string, ChangeSet>; context: Record<string, string> }>; cursor: number }>({ items: [], cursor: 0 });
+  const writingHistory = useRef(new ProjectWritingHistory());
   const writingTrail = useRef<WritingPosition[]>([]);
   const compiledSources = useRef<Record<string, string>>({});
   const currentSources = useRef<{ key: string; documents: Record<string, string> } | null>(null);
@@ -511,31 +512,68 @@ export default function App() {
     [pushToast],
   );
 
-  const applyProjectTexts = useCallback((texts: Record<string, string>, edits: Record<string, ChangeSet>, original?: Record<string, string>) => {
+  const publishWritingHistory = useCallback((prepared: Array<{ file: string; transaction: Transaction; live: boolean }>) => {
     const next = { ...docsRef.current };
-    for (const [file, content] of Object.entries(texts)) {
-      const existing = next[file], savedContent = existing?.savedContent ?? original?.[file] ?? content;
+    for (const { file, transaction, live } of prepared) {
+      const content = transaction.newDoc.toString();
+      const savedContent = next[file]?.savedContent ?? transaction.startState.doc.toString();
       next[file] = { path: file, content, savedContent, dirty: content !== savedContent };
-      const cached = writingSessions.current.get(file);
-      if (cached && cached.state.doc.toString() !== content) {
-        if (cached.state.doc.toString() === (existing?.content ?? original?.[file])) cached.state = cached.state.update({ changes: edits[file], annotations: Transaction.addToHistory.of(false) }).state;
-        else writingSessions.current.delete(file);
+      if (live) {
+        editorRef.current?.dispatchHistory(transaction, file);
+        writingSessions.current.delete(file);
+      } else {
+        const cached = writingSessions.current.get(file);
+        writingSessions.current.set(file, { top: cached?.top ?? 0, left: cached?.left ?? 0, state: transaction.state });
       }
     }
-    // Map the live selection through individual label edits before publishing the buffers.
-    for (const [file, changes] of Object.entries(edits)) editorRef.current?.applyProjectChanges(changes, file);
-    docsRef.current = next; setDocs(next);
+    docsRef.current = next;
+    setDocs(next);
   }, []);
+
+  const applyProjectTexts = useCallback((texts: Record<string, string>, edits: Record<string, ChangeSet>, original: Record<string, string>) => {
+    const member = Symbol();
+    const prepared = Object.entries(edits).filter(([, change]) => !change.empty).map(([file, changes]) => {
+      const live = editorRef.current?.getSession(file);
+      const source = docsRef.current[file]?.content ?? original[file];
+      const cached = writingSessions.current.get(file)?.state;
+      const state = live?.state ?? (cached?.doc.toString() === source ? cached : undefined) ?? detachedHistoryState(source);
+      if (source !== original[file] || state.doc.toString() !== source) throw new Error(tr("app.document.changed.try.again"));
+      const transaction = projectEdit(state, changes, member);
+      if (transaction.newDoc.toString() !== texts[file]) throw new Error(tr("app.document.changed.try.again"));
+      return { file, transaction, live: !!live };
+    });
+    publishWritingHistory(prepared);
+    writingHistory.current.recordGroup(member, prepared.map(item => item.file));
+  }, [publishWritingHistory]);
+
   const projectHistory = useCallback((redo: boolean) => {
-    const history = renameHistory.current, item = history.items[redo ? history.cursor : history.cursor - 1];
-    if (!item) return false;
-    const expected = redo ? item.before : item.after;
-    if (Object.entries(item.context).some(([file, text]) => !(file in expected) && docsRef.current[file]?.content !== text) || Object.values(docsRef.current).some(doc => !(doc.path in item.context) && doc.dirty)) return false;
-    if (!Object.entries(expected).every(([file, content]) => docsRef.current[file]?.content === content)) return false;
-    const edits = redo ? item.edits : Object.fromEntries(Object.entries(item.edits).map(([file, change]) => [file, change.invert(Text.of(item.before[file].split('\n')))]));
-    applyProjectTexts(redo ? item.after : item.before, edits); history.cursor += redo ? 1 : -1;
+    if (collabExtension) return false;
+    if (composing || closingProject.current || fileOperation.current) return true;
+    const history = writingHistory.current, step = history.getStep(redo);
+    if (!step) return true;
+    const prepared = [];
+    for (const file of step.files) {
+      const live = editorRef.current?.getSession(file);
+      const state = live?.state ?? writingSessions.current.get(file)?.state;
+      const source = docsRef.current[file]?.content;
+      const transaction = state && source !== undefined && state.doc.toString() === source ? historyTransaction(state, step, redo) : undefined;
+      if (!transaction) {
+        history.clear();
+        pushToast(tr("app.document.changed.try.again"), 'info');
+        return true;
+      }
+      prepared.push({ file, transaction, live: !!live });
+    }
+    const target = prepared.find(item => item.file === editorRef.current?.getPath()) || prepared[0];
+    publishWritingHistory(prepared);
+    history.advance(redo);
+    if (target.live) editorRef.current?.focusHistory(target.file);
+    else {
+      writingSessions.current.get(target.file)!.focusOnMount = true;
+      void openFile(target.file);
+    }
     return true;
-  }, [applyProjectTexts]);
+  }, [collabExtension, composing, openFile, publishWritingHistory, pushToast]);
   const renameProjectLabel = useCallback(async (before: string, after: string) => {
     const current = projectRef.current, generation = projectGeneration.current;
     if (!current) throw new Error(tr("app.open.a.project.first"));
@@ -549,8 +587,6 @@ export default function App() {
     const originals = Object.fromEntries(Object.keys(result.texts).map(file => [file, sources[file]]));
     const edits = Object.fromEntries(Object.entries(result.edits).map(([file, changes]) => [file, ChangeSet.of(changes, sources[file].length)]));
     applyProjectTexts(result.texts, edits, originals);
-    const history = renameHistory.current;
-    history.items = [...history.items.slice(0, history.cursor), { before: originals, after: result.texts, edits, context: Object.fromEntries(Object.values(docsRef.current).map(doc => [doc.path, doc.content])) }].slice(-30); history.cursor = history.items.length;
     pushToast(tr("app.label.and.references.updated"), 'success', tr("app.count.occurrences.in.files.files", { count: result.count, files: Object.keys(result.texts).length }));
     return result.count;
   }, [applyProjectTexts, pushToast]);
@@ -565,8 +601,6 @@ export default function App() {
       const sources = { [main]: mainSource, [file]: source };
       const plan = planPlaceholder(sources, main, file, selection, kind, editor.getSelection() || 'TODO');
       applyProjectTexts(plan.after, plan.changes, plan.before);
-      const history = renameHistory.current;
-      history.items = [...history.items.slice(0, history.cursor), { before: plan.before, after: plan.after, edits: plan.changes, context: Object.fromEntries(Object.values(docsRef.current).map(doc => [doc.path, doc.content])) }].slice(-30); history.cursor = history.items.length;
       editor.selectRange(plan.from, plan.to);
     } catch (error) { pushToast(tr.text(error instanceof Error ? error.message : String(error)), 'error'); }
   }, [applyProjectTexts, pushToast]);
@@ -581,8 +615,6 @@ export default function App() {
       if (after !== before) {
         const edits = { [main]: ChangeSet.of(textChange(before, after), before.length) };
         applyProjectTexts({ [main]: after }, edits, { [main]: before });
-        const history = renameHistory.current;
-        history.items = [...history.items.slice(0, history.cursor), { before: { [main]: before }, after: { [main]: after }, edits, context: Object.fromEntries(Object.values(docsRef.current).map(doc => [doc.path, doc.content])) }].slice(-30); history.cursor = history.items.length;
       }
       setSettings(value => ({ ...value, engine: value.engine === 'lualatex' ? 'lualatex' : 'xelatex' }));
       editorRef.current?.focus(); pushToast(tr("app.chinese.writing.typography.applied.to.the.main.file"), 'success');
@@ -686,7 +718,7 @@ export default function App() {
       openRequest.current++;
       activePathRef.current = null;
       projectRef.current = next;
-      renameHistory.current = { items: [], cursor: 0 };
+      writingHistory.current.clear();
       writingSessions.current = new Map(); writingTrail.current = []; compiledSources.current = {};
       setProject(next);
       setDocs({});
@@ -1008,7 +1040,7 @@ export default function App() {
       projectGeneration.current++; syncGeneration.current++; inverseGeneration.current++; navigationGeneration.current++; openRequest.current++;
       compileRunId.current = null; compilingRef.current = false; setCompiling(false);
       projectRef.current = null; setProject(null);
-      renameHistory.current = { items: [], cursor: 0 };
+      writingHistory.current.clear();
       writingSessions.current = new Map(); writingTrail.current = []; compiledSources.current = {};
       docsRef.current = {}; setDocs({}); activePathRef.current = null; setActivePath(null); setOpeningFile(null);
       pdfPathRef.current = null; pdfBytesRef.current = null; setPdfPath(null); setPdfBytes(null); setPreviousPdfBytes(null);
@@ -1467,7 +1499,8 @@ export default function App() {
     fileOperation.current = gate;
     let result: ProjectFileOperation | null = null;
     try {
-      result = await run();
+      const operation = await run();
+      result = operation;
       const previous = docsRef.current, reconciled = reconcileFiles(previous, result);
       const active = activePathRef.current;
       for (const [file, change] of Object.entries(reconciled.edits)) editorRef.current?.applyProjectChanges(change, file);
@@ -1485,7 +1518,7 @@ export default function App() {
       writingSessions.current.clear();
       for (const [file, session] of sessions) writingSessions.current.set(file, session);
       for (const point of writingTrail.current) point.file = movedPath(point.file, result);
-      renameHistory.current = { items: [], cursor: 0 };
+      writingHistory.current.renameFiles(file => movedPath(file, operation));
       docsRef.current = reconciled.docs; setDocs(reconciled.docs);
       if (active) {
         const next = movedPath(active, result);
@@ -1591,6 +1624,7 @@ export default function App() {
       if (!window.confirm(`${msg("app.delete.this.file")}\n${basename(file)}\n\n${impact.assets} ${msg("app.assets.variant2")} · ${impact.references} ${msg("app.references.will.break")}.\n${msg("app.the.file.is.moved.to.texpro.trash")}`)) return;
       if (!(await saveAll())) return;
       await window.texpro.deleteProjectFile(currentProject.root, file);
+      writingHistory.current.clear();
       setDocs((current) => {
         if (!current[file]) return current;
         const next = { ...current };
@@ -1618,6 +1652,7 @@ export default function App() {
       if (!window.confirm(`${msg("app.delete.this.folder")}\n${basename(dir)}\n\n${impact.files} ${msg("app.files")} · ${impact.assets} ${msg("app.assets.variant2")} · ${impact.references} ${msg("app.references.will.break")}.\n${msg("app.the.folder.is.moved.to.texpro.trash")}`)) return;
       if (!(await saveAll())) return;
       await window.texpro.deleteProjectFolder(currentProject.root, dir);
+      writingHistory.current.clear();
       setDocs((current) => {
         const next: Record<string, OpenDoc> = {};
         for (const [key, doc] of Object.entries(current)) {
@@ -2333,6 +2368,10 @@ export default function App() {
                   readSource={async file => docsRef.current[file]?.content ?? await window.texpro.readFile(file)}
                   onRenameLabel={renameProjectLabel}
                   onProjectHistory={projectHistory}
+                  canJoinHistory={file => writingHistory.current.canJoin(file)}
+                  onHistoryTransactions={(file, transactions) => {
+                    if (!collabExtension) for (const transaction of transactions) writingHistory.current.record(file, transaction);
+                  }}
                   onCursor={setCursor}
                   onSave={() => void saveActive()}
                   onCompile={() => void runCompile()}
@@ -2534,7 +2573,7 @@ export default function App() {
         activeFile={activePath}
         content={activeDoc?.content || ''}
         onClose={() => setCollabOpen(false)}
-        onSessionChange={(extension, file) => { setCollabExtension(extension); setCollabFile(file); }}
+        onSessionChange={(extension, file) => { writingHistory.current.clear(); setCollabExtension(extension); setCollabFile(file); }}
       />
       <InkStudio
         open={inkOpen}

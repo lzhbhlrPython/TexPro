@@ -7,6 +7,19 @@
   "language": "zh-CN",
   "items": [
     {
+      "id": "https://lzhbhlrpython.github.io/TexStudioPro/blog/project-writing-undo",
+      "url": "https://lzhbhlrpython.github.io/TexStudioPro/blog/project-writing-undo",
+      "title": "连续写作的撤销跟着编辑顺序走",
+      "summary": "在主文件和展开章节之间连续输入，撤销和重做会沿着同一条编辑历史返回对应文件。",
+      "content_text": "在主文件和展开章节之间连续输入，撤销和重做会沿着同一条编辑历史返回对应文件。",
+      "date_published": "2026-12-03T16:00:00.000Z",
+      "tags": [
+        "写作引擎",
+        "连续编辑",
+        "多文件工程"
+      ]
+    },
+    {
       "id": "https://lzhbhlrpython.github.io/TexStudioPro/blog/project-aware-native-writing",
       "url": "https://lzhbhlrpython.github.io/TexStudioPro/blog/project-aware-native-writing",
       "title": "让复杂工程也能参与所见即所得",

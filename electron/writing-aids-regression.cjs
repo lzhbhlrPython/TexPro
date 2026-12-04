@@ -39,7 +39,8 @@ module.exports = async ({ window, key, wait, type, click, line, open, save, shot
   await key('u',['meta','shift']); await wait(`!!document.querySelector('.writing-note.done')`);
   assert.ok((await js(`document.querySelector('.sidebar').textContent`)).includes('修订备忘'));
   console.log('PASS memo resume/complete, CTeX main configuration and paper/studio/night contrast');
-  await key('k',['meta']); await type('language: English'); await key('Enter');
+  await open('language-en');
+  await wait(`document.documentElement.lang==='en'`);
   await wait(`document.querySelector('.panel-heading').textContent.includes('Revision memos')`);
   await shot('aids-en');
   assert.deepEqual(await js('window.__flowErrors || []'),[]);

@@ -1,6 +1,7 @@
 import { EditorView, WidgetType, runScopeHandlers } from '@codemirror/view';
 import { Transaction } from '@codemirror/state';
-import { isolateHistory, redo, undo } from '@codemirror/commands';
+import { isolateHistory } from '@codemirror/commands';
+import { runWritingHistory } from './projectWritingHistory';
 import { appendWritingRow, texEnvironments, writingTable, type WritingTable } from '../lib/texDocument';
 import { msg, type MessageId } from '../i18n';
 import { renderInlineTex, type InlineRenderContext } from '../lib/texInline';
@@ -163,7 +164,9 @@ export class WritingTableWidget extends WidgetType {
     dom.addEventListener('beforeinput', e => {
       const event = e as InputEvent;
       if (event.inputType === 'historyUndo' || event.inputType === 'historyRedo') {
-        event.preventDefault(); (event.inputType === 'historyUndo' ? undo : redo)(bindings.get(dom)!.view);
+        event.preventDefault(); event.stopPropagation();
+        const { view, composing } = bindings.get(dom)!;
+        if (!composing) runWritingHistory(view, event.inputType === 'historyRedo');
       }
     });
     dom.addEventListener('keydown', e => this.keydown(dom, e));
@@ -249,7 +252,9 @@ export class WritingTableWidget extends WidgetType {
       else placeCaret(cell, offset);
       return;
     }
-    if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.stopPropagation(); (e.shiftKey ? redo : undo)(view); return; }
+    if (mod && /^[zy]$/i.test(e.key)) {
+      e.preventDefault(); e.stopPropagation(); runWritingHistory(view, e.shiftKey || e.key.toLowerCase() === 'y'); return;
+    }
     if (mod && e.key.toLowerCase() === 'a') {
       e.preventDefault(); e.stopPropagation();
       view.dispatch({ selection: { anchor: 0, head: view.state.doc.length }, effects: writeTableCell.of(null) }); view.focus(); return;

@@ -8,7 +8,7 @@ import { prosePosition, TEX_CLIPBOARD } from '../lib/writingFormats';
 import { rememberWritingPosition, resumePosition } from '../lib/writingResume';
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Compartment, EditorState, StateEffect, StateField, Transaction, ChangeSet, type Extension } from '@codemirror/state';
+import { Compartment, EditorState, Prec, StateEffect, StateField, Transaction, ChangeSet, type Extension } from '@codemirror/state';
 import {
   EditorView,
   drawSelection,
@@ -23,7 +23,8 @@ import {
   Decoration,
   type DecorationSet,
 } from '@codemirror/view';
-import { cursorLineDown, cursorLineUp, defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory, redo, selectLineDown, selectLineUp, undo } from '@codemirror/commands';
+import { canRedoSelection, canUndoSelection, cursorLineDown, cursorLineUp, defaultKeymap, indentWithTab, isolateHistory, redoSelection, selectLineDown, selectLineUp, undoSelection } from '@codemirror/commands';
+import { projectFileHistory, runWritingHistory } from './projectWritingHistory';
 import { moveWritingContent } from '../lib/writingStructure';
 import { writingReview, reviewWriting } from './writingReview';
 import { WritingReviewBar } from '../components/WritingReviewBar';
@@ -74,6 +75,8 @@ export interface EditorHandle {
   applyProjectChanges: (changes: ChangeSet, file?: string) => void;
   applyExtensionEdits: (source: string, edits: Array<{ from: number; to: number; insert: string }>) => boolean;
   getSession: (file?: string) => import('./writingSession').WritingSession | null;
+  dispatchHistory: (transaction: Transaction, file?: string) => void;
+  focusHistory: (file?: string) => void;
   leaveNote: () => void;
   toggleNote: (note: WritingNote) => boolean;
   moveContent: (direction: -1 | 1) => boolean;
@@ -124,6 +127,8 @@ export interface EditorPaneProps {
   readSource: (file: string) => Promise<string>;
   onRenameLabel: (before: string, after: string) => Promise<number>;
   onProjectHistory: (redo: boolean) => boolean;
+  canJoinHistory: (file: string) => boolean;
+  onHistoryTransactions: (file: string, transactions: readonly Transaction[]) => void;
   onChange: (value: string, before: string) => void;
   inclusionHost?: IncludedEditorHost;
   embedded?: boolean;
@@ -254,6 +259,7 @@ export const EditorPane = forwardRef<EditorHandle, EditorPaneProps>(function Edi
   const plainPasteUntil = useRef(0);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const dispatchingHistory = useRef(false);
   const propsRef = useRef(props);
   propsRef.current = props;
   const focusView = (view: EditorView | null) => {
@@ -345,7 +351,18 @@ export const EditorPane = forwardRef<EditorHandle, EditorPaneProps>(function Edi
         compartments.lineNumbers.of(props.settings.showLineNumbers && !props.embedded ? lineNumbers() : []),
         highlightActiveLineGutter(),
         highlightSpecialChars(),
-        history(),
+        projectFileHistory(
+          () => !!propsRef.current.collabExtension || propsRef.current.canJoinHistory(props.path),
+          redo => propsRef.current.onProjectHistory(redo),
+        ),
+        Prec.high(EditorView.domEventHandlers({
+          beforeinput(event, view) {
+            if (event.inputType !== 'historyUndo' && event.inputType !== 'historyRedo') return false;
+            event.preventDefault();
+            if (!view.composing) runWritingHistory(view, event.inputType === 'historyRedo');
+            return true;
+          },
+        })),
         writingTargets,
         stableWritingInput,
         stableViewport,
@@ -374,9 +391,11 @@ export const EditorPane = forwardRef<EditorHandle, EditorPaneProps>(function Edi
           { key: 'F4', run: view => navigatePlaceholder(view, 1) },
           { key: 'Shift-F4', run: view => navigatePlaceholder(view, -1) },
           { key: 'F2', run: () => { startRename(); return true; } },
-          { key: 'Mod-z', run: () => propsRef.current.onProjectHistory(false) },
-          { key: 'Mod-Shift-z', run: () => propsRef.current.onProjectHistory(true) },
-          { key: 'Mod-y', run: () => propsRef.current.onProjectHistory(true) },
+          { key: 'Mod-z', run: view => !view.composing && runWritingHistory(view, false), preventDefault: true },
+          { key: 'Mod-Shift-z', run: view => !view.composing && runWritingHistory(view, true), preventDefault: true },
+          { key: 'Mod-y', run: view => !view.composing && runWritingHistory(view, true), preventDefault: true },
+          { key: 'Mod-u', run: view => canUndoSelection(view.state) && undoSelection(view), preventDefault: true },
+          { win: 'Alt-u', linux: 'Alt-u', run: view => canRedoSelection(view.state) && redoSelection(view), preventDefault: true },
           ...completionKeymap,
           { key: 'Tab', run: view => !view.composing && acceptCompletion(view) },
           { key: 'Escape', run: view => view.dom.querySelector('.cm-tooltip') ? false : leaveWritingBlock(view) },
@@ -439,7 +458,6 @@ export const EditorPane = forwardRef<EditorHandle, EditorPaneProps>(function Edi
           ...closeBracketsKeymap,
           ...defaultKeymap,
           ...searchKeymap,
-          ...historyKeymap,
           ...foldKeymap,
           ...lintKeymap,
           indentWithTab,
@@ -558,9 +576,10 @@ export const EditorPane = forwardRef<EditorHandle, EditorPaneProps>(function Edi
           },
         }),
         EditorView.updateListener.of((update) => {
-          if (update.docChanged) {
+          if (update.docChanged && !dispatchingHistory.current) {
             if (!update.transactions.some(transaction => transaction.annotation(externalWritingUpdate))) propsRef.current.onFocus?.();
             propsRef.current.onChange(update.state.doc.toString(), update.startState.doc.toString());
+            propsRef.current.onHistoryTransactions(props.path, update.transactions);
           }
           if (update.selectionSet || update.docChanged || update.focusChanged) {
             scheduleBubble(update.view);
@@ -606,7 +625,11 @@ export const EditorPane = forwardRef<EditorHandle, EditorPaneProps>(function Edi
     const cached = props.sessions.get(props.path);
     const resumed = !cached && resumePosition(props.root, props.path, props.value);
     if (resumed && !props.embedded) { restoreWritingPosition(view, resumed); if (!resumed.top) view.dispatch({ effects: EditorView.scrollIntoView(resumed.head, { y: 'center' }) }); }
-    if (cached) view.requestMeasure({ read: () => null, write: () => { view.scrollDOM.scrollTop = cached.top; view.scrollDOM.scrollLeft = cached.left; } });
+    if (cached?.focusOnMount) {
+      delete cached.focusOnMount;
+      view.dispatch({ scrollIntoView: true });
+      focusView(view);
+    } else if (cached) view.requestMeasure({ read: () => null, write: () => { view.scrollDOM.scrollTop = cached.top; view.scrollDOM.scrollLeft = cached.left; } });
     const selection = state.selection.main;
     const line = state.doc.lineAt(selection.head);
     propsRef.current.onCursor({
@@ -734,6 +757,19 @@ export const EditorPane = forwardRef<EditorHandle, EditorPaneProps>(function Edi
       getDocumentIdentity() { return viewRef.current?.state.doc ?? null; },
       renameLabel() { startRename(); },
       getSession() { const view = viewRef.current; return view ? { state: view.state, top: view.scrollDOM.scrollTop, left: view.scrollDOM.scrollLeft } : null; },
+      dispatchHistory(transaction) {
+        const view = viewRef.current;
+        if (!view) return;
+        dispatchingHistory.current = true;
+        try { view.dispatch(transaction); }
+        finally { dispatchingHistory.current = false; }
+      },
+      focusHistory() {
+        const view = viewRef.current;
+        if (!view) return;
+        view.dispatch({ scrollIntoView: true });
+        if (document.activeElement?.closest('.cm-editor') !== view.dom) focusView(view);
+      },
       applyProjectChanges(changes) { const view = viewRef.current; if (view) view.dispatch({ changes, annotations: [Transaction.addToHistory.of(false), externalWritingUpdate.of(true)], effects: view.scrollSnapshot() }); },
       applyExtensionEdits(source, edits) {
         const view = viewRef.current;
@@ -819,10 +855,10 @@ export const EditorPane = forwardRef<EditorHandle, EditorPaneProps>(function Edi
         focusView(viewRef.current);
       },
       undo() {
-        if (viewRef.current) undo(viewRef.current);
+        if (viewRef.current && !viewRef.current.composing) runWritingHistory(viewRef.current, false);
       },
       redo() {
-        if (viewRef.current) redo(viewRef.current);
+        if (viewRef.current && !viewRef.current.composing) runWritingHistory(viewRef.current, true);
       },
       scrollToBottom() {
         const view = viewRef.current;

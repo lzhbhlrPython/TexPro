@@ -18,8 +18,8 @@ export function composedEditorHandle(root: () => EditorHandle | null, focused: (
       return (...args: unknown[]) => {
         let owner: string | undefined;
         if (['applyWriting', 'restoreWriting', 'restorePosition', 'toggleNote'].includes(key)) owner = (args[0] as { file?: string } | undefined)?.file;
-        if (key === 'getSession') owner = args[0] as string | undefined;
-        if (key === 'applyProjectChanges') owner = args[1] as string | undefined;
+        if (key === 'getSession' || key === 'focusHistory') owner = args[0] as string | undefined;
+        if (key === 'applyProjectChanges' || key === 'dispatchHistory') owner = args[1] as string | undefined;
         const handle = owner ? file(owner) : focused() || root();
         if (!handle) return key === 'applyWriting' || key === 'toggleNote' ? false : null;
         return Reflect.apply(handle[key], handle, args);

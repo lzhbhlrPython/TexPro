@@ -2,7 +2,7 @@ import type { EditorState } from '@codemirror/state';
 import type { EditorView } from '@codemirror/view';
 
 export interface WritingPosition { file: string; anchor: number; head: number; top: number; left: number }
-export interface WritingSession { state: EditorState; top: number; left: number }
+export interface WritingSession { state: EditorState; top: number; left: number; focusOnMount?: boolean }
 export type WritingSessions = Map<string, WritingSession>;
 
 /** Embedded file editors share their paper's scroll container. */
